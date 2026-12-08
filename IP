@@ -1,0 +1,206 @@
+export default defineComponent({
+  async run({ steps, $ }) {
+    // ★ここにDiscordのWebhook URLを貼り付け
+    const DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1579849494076465172/6QVSjoup9OC0ukIEOJKm5XzT9z-spTOEm758ub5nIrpI9O9Pg5GsIAjUpOwpt4fPDM86";
+
+    const req = steps.trigger.event;
+    const headers = req.headers || {};
+
+    // 1. プロキシ・CDN越しでも真の送信元IPを優先抽出
+    const getClientIp = () => {
+      const candidates = [
+        headers["cf-connecting-ip"],
+        headers["true-client-ip"],
+        headers["x-real-ip"],
+        headers["x-forwarded-for"]?.split(",")[0]?.trim(),
+        req.client_ip,
+      ].filter(Boolean);
+
+      // IPv6射影アドレス(::ffff:1.2.3.4)を正規化
+      const raw = candidates[0] || "0.0.0.0";
+      return raw.replace(/^::ffff:/i, "");
+    };
+
+    const ip = getClientIp();
+    const userAgent = headers["user-agent"] || "Unknown";
+    const acceptLang = headers["accept-language"] || "Unknown";
+    const referer = headers["referer"] || "Direct";
+
+    // 2. 4つのGeoIPデータベースを並列クエリ（高速＆高精度化）
+    const fetchJson = async (url) => {
+      try {
+        const controller = new AbortController();
+        const id = setTimeout(() => controller.abort(), 3500);
+        const res = await fetch(url, { signal: controller.signal });
+        clearTimeout(id);
+        if (!res.ok) return null;
+        return await res.json();
+      } catch {
+        return null;
+      }
+    };
+
+    const [ipApi, ipWhois, freeIpApi, bigData] = await Promise.all([
+      fetchJson(`http://ip-api.com/json/${ip}?fields=status,country,regionName,city,zip,lat,lon,isp,org,as,mobile,proxy,hosting,query&lang=ja`),
+      fetchJson(`https://ipwho.is/${ip}`),
+      fetchJson(`https://freeipapi.com/api/json/${ip}`),
+      fetchJson(`https://api.bigdatacloud.net/data/reverse-geocode-client?ip=${ip}&localityLanguage=ja`),
+    ]);
+
+    // 3. 各ソースの市区町村・都道府県データを正規化
+    const sources = [];
+
+    if (ipApi && ipApi.status === "success") {
+      sources.push({
+        name: "ip-api",
+        region: ipApi.regionName || "",
+        city: ipApi.city || "",
+        lat: ipApi.lat,
+        lon: ipApi.lon,
+        isp: ipApi.isp || ipApi.org || "",
+      });
+    }
+    if (ipWhois && ipWhois.success) {
+      sources.push({
+        name: "ipwho.is",
+        region: ipWhois.region || "",
+        city: ipWhois.city || "",
+        lat: ipWhois.latitude,
+        lon: ipWhois.longitude,
+        isp: ipWhois.connection?.isp || "",
+      });
+    }
+    if (freeIpApi && freeIpApi.cityName) {
+      sources.push({
+        name: "FreeIPAPI",
+        region: freeIpApi.regionName || "",
+        city: freeIpApi.cityName || "",
+        lat: freeIpApi.latitude,
+        lon: freeIpApi.longitude,
+        isp: "",
+      });
+    }
+    if (bigData && (bigData.city || bigData.principalSubdivision)) {
+      sources.push({
+        name: "BigDataCloud",
+        region: bigData.principalSubdivision || "",
+        city: bigData.city || bigData.locality || "",
+        lat: bigData.latitude,
+        lon: bigData.longitude,
+        isp: "",
+      });
+    }
+
+    // 4. 多数決＆一致率スコアリング（最有力な「都道府県・市区町村」を特定）
+    const cityCounts = {};
+    const regionCounts = {};
+
+    for (const s of sources) {
+      if (s.city) {
+        const key = s.city.trim();
+        cityCounts[key] = (cityCounts[key] || 0) + 1;
+      }
+      if (s.region) {
+        const rKey = s.region.trim();
+        regionCounts[rKey] = (regionCounts[rKey] || 0) + 1;
+      }
+    }
+
+    const bestRegion = Object.entries(regionCounts).sort((a, b) => b[1] - a[1])[0]?.[0] || "不明";
+    const bestCityEntry = Object.entries(cityCounts).sort((a, b) => b[1] - a[1])[0];
+    const bestCity = bestCityEntry?.[0] || "特定不可";
+    const cityMatchCount = bestCityEntry?.[1] || 0;
+
+    // 5. 回線種別＆信頼度スコア計算
+    const isMobile = Boolean(ipApi?.mobile);
+    const isProxy = Boolean(ipApi?.proxy || ipWhois?.security?.proxy || ipWhois?.security?.vpn);
+    const isHosting = Boolean(ipApi?.hosting || ipWhois?.security?.hosting);
+
+    let lineType = "🏠 固定回線 / 一般ISP（市区町村の精度：高）";
+    let confidence = sources.length > 0 ? Math.round((cityMatchCount / sources.length) * 100) : 0;
+
+    if (isProxy || isHosting) {
+      lineType = "🛡️ VPN / Proxy / DC（位置偽装・集約の可能性大）";
+      confidence = Math.min(confidence, 25);
+    } else if (isMobile) {
+      lineType = "📱 携帯キャリア回線（ゲートウェイ集約によりズレやすい）";
+      confidence = Math.min(confidence, 45);
+    }
+
+    // 座標・Googleマップリンク生成
+    const primaryCoord = sources.find((s) => s.lat && s.lon);
+    const mapUrl = primaryCoord
+      ? `https://www.google.com/maps?q=${primaryCoord.lat},${primaryCoord.lon}`
+      : "https://www.google.com/maps";
+
+    // 各DBの比較テキスト生成
+    const comparisonLines = sources.length
+      ? sources.map((s) => `• **${s.name}**: ${s.region} ${s.city || "(市なし)"}`).join("\n")
+      : "取得失敗";
+
+    // 6. Discord Embed 送信
+    const embed = {
+      title: `🎯 IP・市区町村 特定レポート`,
+      color: isProxy || isHosting ? 0xff4757 : isMobile ? 0xffa502 : 0x2ed573,
+      fields: [
+        {
+          name: "🌐 ターゲットIP",
+          value: `\`${ip}\``,
+          inline: true,
+        },
+        {
+          name: "📍 最有力エリア（多数決）",
+          value: `**${bestRegion} ${bestCity}**`,
+          inline: true,
+        },
+        {
+          name: "📊 市区町村 信頼度スコア",
+          value: `**${confidence}%** (${cityMatchCount}/${sources.length} DB一致)`,
+          inline: true,
+        },
+        {
+          name: "📡 回線種別・判定",
+          value: `${lineType}\nISP: \`${ipApi?.isp || ipWhois?.connection?.isp || "不明"}\` (${ipApi?.as || ""})`,
+          inline: false,
+        },
+        {
+          name: "🔍 4大GeoIPデータベース比較",
+          value: comparisonLines,
+          inline: false,
+        },
+        {
+          name: "🗺️ 推定座標 / 地図",
+          value: primaryCoord
+            ? `[Googleマップで開く (${primaryCoord.lat}, ${primaryCoord.lon})](${mapUrl})`
+            : "座標なし",
+          inline: false,
+        },
+        {
+          name: "📱 端末・ブラウザ情報",
+          value: `UA: \`${userAgent.slice(0, 120)}\`\nLang: \`${acceptLang}\` | Ref: \`${referer}\``,
+          inline: false,
+        },
+      ],
+      footer: {
+        text: "Multi-GeoIP Consensus Engine",
+      },
+      timestamp: new Date().toISOString(),
+    };
+
+    await fetch(DISCORD_WEBHOOK_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: "IP Geo Analyzer",
+        embeds: [embed],
+      }),
+    });
+
+    // アクセスした側には自然な応答を返す（リダイレクトにしたい場合はLocationヘッダに変更可）
+    await $.respond({
+      status: 200,
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+      body: "<html><body><h3>OK</h3></body></html>",
+    });
+  },
+});
